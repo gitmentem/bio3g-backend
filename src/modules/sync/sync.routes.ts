@@ -1,3 +1,6 @@
+import { ingestDiagnostics } from './sync.service.js';
+import type { IJwtUserPayload } from '../../types/auth.js';
+import type { TDiagnosticBatch } from './sync.schemas.js';
 import type { FastifyInstance } from 'fastify';
 import {
   ackReaderCommands,
@@ -19,6 +22,7 @@ import {
   verifyPassword,
 } from './sync.controller.js';
 import {
+  diagnosticBatchSchema,
   ackReaderCommandsSchema,
   attendanceHistoryQuerySchema,
   deleteFaceTemplateSchema,
@@ -28,10 +32,26 @@ import {
   saveTemplateExpirySchema,
   setEmployeeAdminSchema,
   uploadAttendanceSchema,
+  uploadAttendanceV2Schema,
   verifySitePasswordSchema,
 } from './sync.schemas.js';
 
 export async function syncRoutes(app: FastifyInstance): Promise<void> {
+  // Dedicated v2 path prevents old deployments from silently discarding punch IDs.
+  app.post(
+    '/attendance/upload-v2',
+    { preHandler: app.authenticateUser, schema: { body: uploadAttendanceV2Schema } },
+    uploadAttendanceClock,
+  );
+  app.post(
+    '/diagnostics/batch',
+    { preHandler: app.authenticateUser, bodyLimit: 65536, schema: { body: diagnosticBatchSchema } },
+    async (req, reply) =>
+      reply.ok(
+        await ingestDiagnostics(app, req.user as IJwtUserPayload, req.body as TDiagnosticBatch),
+      ),
+  );
+
   app.get('/status', { preHandler: app.authenticateUser }, status);
 
   app.get(

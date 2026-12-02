@@ -1,3 +1,4 @@
+import type { PoolConnection } from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2';
 import type { Db } from '../pool.js';
 import { execute, query } from '../pool.js';
@@ -55,7 +56,13 @@ function toAttendanceRecord(row: IAttendanceRow): IAttendanceRecord {
 
 export async function attendanceExists(
   db: Db,
-  options: { employeeId: number; readerId: number; clockTime: string },
+  options: {
+    employeeId: number;
+    readerId: number;
+    clockTime: string;
+    status: number;
+    siteId: number;
+  },
 ): Promise<boolean> {
   const rows = await query<Array<RowDataPacket & { attendance_id: number }>>(
     db,
@@ -64,19 +71,20 @@ export async function attendanceExists(
       FROM attendance
       WHERE employee_id = ?
         AND reader_id = ?
-        AND clock = ?
+        AND clock = ? AND status = ? AND attendance_site_id = ?
       LIMIT 1
     `,
-    [options.employeeId, options.readerId, options.clockTime],
+    [options.employeeId, options.readerId, options.clockTime, options.status, options.siteId],
   );
 
   return rows.length > 0;
 }
 
-export async function insertAttendance(db: Db, input: IAttendanceUploadInput): Promise<void> {
-  await execute(
-    db,
-    `
+export async function insertAttendance(
+  db: Db | PoolConnection,
+  input: IAttendanceUploadInput,
+): Promise<number> {
+  const sql = `
       INSERT INTO attendance (
         attendance_site_id,
         employee_pin,
@@ -95,20 +103,24 @@ export async function insertAttendance(db: Db, input: IAttendanceUploadInput): P
         site_activity_code
       )
       VALUES (?, ?, ?, ?, ?, 15, ?, ?, ?, 'No', 0, 0.0, ?, ?, NULL)
-    `,
-    [
-      input.attendanceSiteId,
-      input.employeePin,
-      input.employeeId,
-      input.readerId,
-      input.clockTime,
-      input.status,
-      input.workCode,
-      input.jobCode,
-      input.clockGps,
-      input.clockPhoto,
-    ],
-  );
+    `;
+  const params = [
+    input.attendanceSiteId,
+    input.employeePin,
+    input.employeeId,
+    input.readerId,
+    input.clockTime,
+    input.status,
+    input.workCode,
+    input.jobCode,
+    input.clockGps,
+    input.clockPhoto,
+  ];
+  const result =
+    'getConnection' in db
+      ? await execute(db, sql, params)
+      : (await db.execute<import('mysql2').ResultSetHeader>(sql, params))[0];
+  return result.insertId;
 }
 
 export async function listAttendanceByDate(
@@ -121,7 +133,7 @@ export async function listAttendanceByDate(
       SELECT
         att.attendance_id,
         att.employee_id,
-        emp.pin AS employee_pin,
+        COALESCE(emp.pin, att.employee_pin) AS employee_pin,
         emp.name AS employee_name,
         emp.status AS employee_status,
         att.reader_id,
@@ -129,15 +141,16 @@ export async function listAttendanceByDate(
         att.clock,
         att.status
       FROM attendance AS att
-      JOIN employee AS emp
+      LEFT JOIN employee AS emp
         ON att.employee_id = emp.employee_id
       LEFT JOIN reader AS rdr
         ON att.reader_id = rdr.reader_id
-      WHERE emp.site_id = ?
+      WHERE (att.attendance_site_id = ?
+        OR (COALESCE(att.attendance_site_id,0) = 0 AND emp.site_id = ?))
         AND DATE(att.clock) = ?
       ORDER BY emp.name ASC, att.employee_id ASC, att.clock ASC, att.attendance_id ASC
     `,
-    [options.siteId, options.date],
+    [options.siteId, options.siteId, options.date],
   );
 
   return rows.map(toAttendanceRecord);
