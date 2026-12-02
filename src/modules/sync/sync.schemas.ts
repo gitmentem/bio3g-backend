@@ -82,7 +82,7 @@ export const verifySitePasswordSchema = z.object({
 
 export type TVerifySitePasswordBody = z.infer<typeof verifySitePasswordSchema>;
 
-const diagnosticEventSchema = z
+export const diagnosticEventSchema = z
   .object({
     sequence: z.number().int().positive(),
     utcOffsetMinutes: z.number().int().min(-840).max(840).optional(),
@@ -173,3 +173,143 @@ export const diagnosticBatchSchema = z
   .object({ events: z.array(diagnosticEventSchema).min(1).max(50) })
   .strict();
 export type TDiagnosticBatch = z.infer<typeof diagnosticBatchSchema>;
+
+// Strict failure metadata: no arbitrary strings, payloads, SQL or biometric data.
+const metric = z.number().finite();
+const label = z.string().regex(/^[a-zA-Z0-9_.:-]{1,100}$/);
+export const diagnosticFrameSchema = z
+  .object({
+    timestampMs: metric,
+    frameIndex: metric,
+    elapsedMs: metric,
+    width: metric.optional(),
+    height: metric.optional(),
+    rotation: metric.optional(),
+    previewWidth: metric.optional(),
+    previewHeight: metric.optional(),
+    scale: metric.optional(),
+    faceCount: metric.optional(),
+    detectionScore: metric.optional(),
+    qualityScore: metric.optional(),
+    qualityAvailable: z.boolean().optional(),
+    detectionAvailable: z.boolean().optional(),
+    qualityThreshold: metric.optional(),
+    detectionThreshold: metric.optional(),
+    left: metric.optional(),
+    top: metric.optional(),
+    right: metric.optional(),
+    bottom: metric.optional(),
+    facePixelWidth: metric.optional(),
+    facePixelHeight: metric.optional(),
+    exposureTimeNs: metric.optional(),
+    iso: metric.optional(),
+    focusState: metric.optional(),
+    exposureState: metric.optional(),
+    whiteBalanceState: metric.optional(),
+    focusDistance: metric.optional(),
+    cameraMetadataAgeMs: metric.optional(),
+    sampleLumaMean: metric.optional(),
+    sampleLumaStdDev: metric.optional(),
+    sampleEdgeMean: metric.optional(),
+    livenessScore: metric.optional(),
+    camera: z.enum(['front', 'rear']),
+    livenessVerdict: z.enum(['real', 'fake', 'other']).optional(),
+    outcome: label,
+    errorClass: label.optional(),
+    sdkErrorCode: z
+      .string()
+      .regex(/^0x[0-9a-fA-F]{1,16}$/)
+      .optional(),
+  })
+  .strict();
+export const diagnosticContextSchema = z
+  .object({
+    exitReason: metric.optional(),
+    exitStatus: metric.optional(),
+    exitTimestampMs: metric.optional(),
+    exitPssKb: metric.optional(),
+    exitRssKb: metric.optional(),
+    appState: z.enum(['active', 'background', 'inactive', 'unknown', 'extension']).optional(),
+    networkType: z
+      .enum([
+        'none',
+        'unknown',
+        'cellular',
+        'wifi',
+        'bluetooth',
+        'ethernet',
+        'wimax',
+        'vpn',
+        'other',
+      ])
+      .optional(),
+    connected: z.boolean().optional(),
+    reachable: z.boolean().optional(),
+    memoryAvailableBytes: metric.nonnegative().optional(),
+    memoryTotalBytes: metric.nonnegative().optional(),
+    heapUsedBytes: metric.nonnegative().optional(),
+    heapMaxBytes: metric.nonnegative().optional(),
+    freeStorageBytes: metric.nonnegative().optional(),
+    lowMemory: z.boolean().optional(),
+    powerSave: z.boolean().optional(),
+    thermalStatus: metric.optional(),
+    batteryPercent: metric.optional(),
+    processUptimeMs: metric.nonnegative().optional(),
+    pendingClocks: metric.nonnegative().optional(),
+    templateCount: metric.nonnegative().optional(),
+    requestId: label.optional(),
+    httpStatus: metric.optional(),
+    attendanceId: metric.optional(),
+    responseDuplicate: z.boolean().optional(),
+    deviceManufacturer: label.optional(),
+    deviceModel: label.optional(),
+    sdkVersion: label.optional(),
+    matchThreshold: metric.optional(),
+    livenessEnabled: z.boolean().optional(),
+    model: z.enum(['2d_light', '2d_ensemble_light']).optional(),
+    framesObserved: metric.nonnegative().optional(),
+    framesEvicted: metric.nonnegative().optional(),
+  })
+  .strict();
+export const diagnosticReportSchema = diagnosticEventSchema
+  .extend({
+    version: z.literal(2),
+    action: z.literal('failure.report'),
+    context: diagnosticContextSchema,
+    frames: z.array(diagnosticFrameSchema).max(12),
+    timeline: z
+      .array(
+        diagnosticEventSchema.pick({
+          timestamp: true,
+          action: true,
+          outcome: true,
+          stage: true,
+          errorCode: true,
+          durationMs: true,
+        }),
+      )
+      .max(24),
+  })
+  .strict();
+export const diagnosticServerEventSchema = diagnosticEventSchema
+  .extend({
+    version: z.literal(2),
+    action: z.literal('server.upload'),
+    platform: z.literal('server'),
+    context: diagnosticContextSchema,
+  })
+  .strict();
+export const diagnosticBatchV2Schema = z
+  .object({
+    events: z
+      .array(z.union([diagnosticEventSchema, diagnosticReportSchema]))
+      .min(1)
+      .max(50),
+  })
+  .strict();
+
+export type TDiagnosticBatchV2 = z.infer<typeof diagnosticBatchV2Schema>;
+
+export type TStoredDiagnosticBatch = {
+  events: (TDiagnosticBatchV2['events'][number] | z.infer<typeof diagnosticServerEventSchema>)[];
+};

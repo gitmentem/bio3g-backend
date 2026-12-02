@@ -23,6 +23,7 @@ import {
 } from './sync.controller.js';
 import {
   diagnosticBatchSchema,
+  diagnosticBatchV2Schema,
   ackReaderCommandsSchema,
   attendanceHistoryQuerySchema,
   deleteFaceTemplateSchema,
@@ -37,6 +38,22 @@ import {
 } from './sync.schemas.js';
 
 export async function syncRoutes(app: FastifyInstance): Promise<void> {
+  app.post(
+    '/diagnostics/batch-v2',
+    {
+      preHandler: app.authenticateUser,
+      bodyLimit: 65536,
+      schema: { body: diagnosticBatchV2Schema },
+    },
+    async (req, reply) =>
+      reply.ok(
+        await ingestDiagnostics(
+          app,
+          req.user as IJwtUserPayload,
+          req.body as import('./sync.schemas.js').TDiagnosticBatchV2,
+        ),
+      ),
+  );
   // Dedicated v2 path prevents old deployments from silently discarding punch IDs.
   app.post(
     '/attendance/upload-v2',

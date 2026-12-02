@@ -522,7 +522,7 @@ export async function acknowledgeReaderCommands(
 export async function ingestDiagnostics(
   app: FastifyInstance,
   user: IJwtUserPayload,
-  body: import('./sync.schemas.js').TDiagnosticBatch,
+  body: import('./sync.schemas.js').TStoredDiagnosticBatch,
 ) {
   const db = await getUserDb(app, user);
   try {

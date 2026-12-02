@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { IJwtUserPayload } from '../../types/auth.js';
 import type {
@@ -29,6 +31,7 @@ import {
   saveTemplateExpiry,
   setEmployeeAdmin,
   uploadAttendance,
+  ingestDiagnostics,
   verifySitePassword,
 } from './sync.service.js';
 
@@ -122,8 +125,58 @@ export async function updateEmployeeAdmin(req: FastifyRequest, reply: FastifyRep
 
 export async function uploadAttendanceClock(req: FastifyRequest, reply: FastifyReply) {
   const body = req.body as TUploadAttendanceBody;
-  const result = await uploadAttendance(req.server, req.user as IJwtUserPayload, body);
-  return reply.ok(result);
+  const requestId = randomUUID();
+  const started = performance.now();
+  reply.header('X-Bio3g-Request-Id', requestId);
+  const record = (
+    outcome: 'success' | 'failure',
+    context: { attendanceId?: number; responseDuplicate?: boolean; httpStatus: number },
+    errorCode?: string,
+  ) => {
+    if (!body.clientPunchId || !req.url.split('?')[0]?.endsWith('/attendance/upload-v2')) return;
+    // Independent best-effort evidence. Never replace the clock transaction's result/error.
+    void ingestDiagnostics(req.server, req.user as IJwtUserPayload, {
+      events: [
+        {
+          version: 2,
+          eventId: randomUUID(),
+          sessionId: requestId,
+          sequence: 1,
+          timestamp: new Date().toISOString(),
+          action: 'server.upload',
+          outcome,
+          appVersion: '1',
+          platform: 'server',
+          osVersion: 'node',
+          punchId: body.clientPunchId,
+          stage: 'server.attendance.transaction',
+          durationMs: performance.now() - started,
+          context: { ...context, requestId },
+          ...(errorCode ? { errorCode } : {}),
+        },
+      ],
+    }).catch(() => req.log.warn({ requestId }, 'Clock diagnostic persistence failed'));
+  };
+  try {
+    const result = await uploadAttendance(req.server, req.user as IJwtUserPayload, body);
+    record('success', {
+      httpStatus: 200,
+      ...('attendanceId' in result ? { attendanceId: result.attendanceId } : {}),
+      responseDuplicate: result.duplicate,
+    });
+    return reply.ok({ ...result, requestId });
+  } catch (error) {
+    const failure = error as { code?: string; statusCode?: number };
+    const code =
+      typeof failure.code === 'string' &&
+      /^(MYSQL_[0-9]{1,5}|CLOCK_STORAGE_FAILED|CLOCK_MIGRATION_REQUIRED|CLOCK_ID_CONFLICT|DB_POOL_LIMIT_REACHED|DATABASE_CONNECTION_ERROR|UNAUTHORIZED)$/.test(
+        failure.code,
+      )
+        ? failure.code
+        : 'UNEXPECTED';
+    record('failure', { httpStatus: failure.statusCode ?? 500 }, code);
+    throw error;
+  }
 }
 
 export async function listReaderCommands(req: FastifyRequest, reply: FastifyReply) {

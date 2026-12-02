@@ -335,3 +335,172 @@ test('nontransactional attendance engine refuses UUID uploads without recording 
     await app.close();
   }
 });
+
+test('rich failure reports retain bounded context, reject secrets and correlate server receipts', async () => {
+  const app = await buildApp(
+    loadEnv({
+      NODE_ENV: 'production',
+      DB_USER: 'test',
+      DB_PASSWORD: 'test',
+      DB_NAME: 'test',
+      JWT_SECRET: 'isolated-test-secret',
+    }),
+  );
+  const database = new FakeDatabase();
+  app.dbPools.getPool = async () => database as unknown as Db;
+  const headers = {
+    authorization: `Bearer ${app.jwt.sign({ sub: 'test', kind: 'site', serverAddress: 'test', siteId: 7, siteCode: 'TEST', siteName: 'Test', readerId: 5, tokenUse: 'access' })}`,
+  };
+  const report = {
+    version: 2,
+    eventId: randomUUID(),
+    sessionId: randomUUID(),
+    sequence: 1,
+    timestamp: new Date().toISOString(),
+    appVersion: '0.0.18',
+    platform: 'android',
+    osVersion: '34',
+    action: 'failure.report',
+    outcome: 'failure',
+    attemptId: randomUUID(),
+    errorCode: 'LIVENESS_FAILED',
+    stage: 'recognition.total',
+    context: {
+      appState: 'active',
+      networkType: 'wifi',
+      connected: true,
+      freeStorageBytes: 123456,
+      templateCount: 100,
+      model: '2d_light',
+      framesObserved: 20,
+      framesEvicted: 8,
+    },
+    frames: [
+      {
+        timestampMs: Date.now(),
+        frameIndex: 20,
+        elapsedMs: 350,
+        camera: 'rear',
+        outcome: 'liveness_rejected',
+        width: 1080,
+        height: 1920,
+        faceCount: 1,
+        left: 0.2,
+        top: 0.2,
+        right: 0.7,
+        bottom: 0.7,
+        facePixelWidth: 540,
+        facePixelHeight: 960,
+        livenessScore: 0.2,
+        livenessVerdict: 'fake',
+        qualityScore: 0.9,
+        iso: 400,
+        sampleLumaMean: 100,
+      },
+    ],
+    timeline: [
+      {
+        timestamp: new Date().toISOString(),
+        action: 'recognition',
+        outcome: 'failure',
+        errorCode: 'LIVENESS_FAILED',
+      },
+    ],
+  };
+  const ingest = (events: unknown[], route = '/api/v1/sync/diagnostics/batch-v2') =>
+    app.inject({ method: 'POST', url: route, headers, payload: { events } });
+  try {
+    assert.equal(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/sync/diagnostics/batch-v2',
+          payload: { events: [report] },
+        })
+      ).statusCode,
+      401,
+    );
+    const first = await ingest([report]);
+    assert.equal(first.statusCode, 200);
+    assert.deepEqual(first.json().data.acceptedEventIds, [report.eventId]);
+    assert.equal((await ingest([report])).statusCode, 200);
+    assert.equal(database.events.size, 1);
+    const saved = [...database.events.values()][0]!;
+    assert.equal(saved[0], 7);
+    assert.equal(saved[1], 5);
+    assert.equal(JSON.parse(saved[8] as string).frames[0].livenessScore, 0.2);
+    assert.equal((await ingest([report], '/api/v1/sync/diagnostics/batch')).statusCode, 400);
+    for (const bad of [
+      { ...report, context: { ...report.context, token: 'SECRET' } },
+      { ...report, frames: [{ ...report.frames[0], photo: 'SECRET' }] },
+      { ...report, timeline: [{ ...report.timeline[0], rawSql: 'SECRET' }] },
+      { ...report, frames: Array(13).fill(report.frames[0]) },
+      { ...report, timeline: Array(25).fill(report.timeline[0]) },
+      { ...report, platform: 'server', action: 'server.upload' },
+    ])
+      assert.equal((await ingest([bad])).statusCode, 400);
+    database.failDiagnostic = true;
+    assert.equal((await ingest([{ ...report, eventId: randomUUID() }])).statusCode, 503);
+    database.failDiagnostic = false;
+    const punch = {
+      clientPunchId: randomUUID(),
+      employeeId: 1,
+      employeePin: 'test',
+      clockTime: '2026-12-02 10:00:00',
+      status: 0,
+    };
+    const upload = () =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/sync/attendance/upload-v2',
+        headers,
+        payload: punch,
+      });
+    const response = await upload();
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['x-bio3g-request-id'], response.json().data.requestId);
+    // The server audit write is intentionally independent of the response.
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    let serverEvents = [...database.events.values()]
+      .map((row) => JSON.parse(row[8] as string))
+      .filter((e) => e.action === 'server.upload');
+    assert.equal(serverEvents.length, 1);
+    assert.equal(serverEvents[0].context.requestId, response.json().data.requestId);
+    assert.equal(serverEvents[0].context.attendanceId, response.json().data.attendanceId);
+    const replay = await upload();
+    assert.equal(replay.json().data.duplicate, true);
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(database.attendance.length, 1);
+    serverEvents = [...database.events.values()]
+      .map((row) => JSON.parse(row[8] as string))
+      .filter((e) => e.action === 'server.upload');
+    assert.equal(serverEvents.length, 2);
+    assert(serverEvents.some((e) => e.context.responseDuplicate === true));
+    database.failAttendance = true;
+    const failedSave = await app.inject({
+      method: 'POST',
+      url: '/api/v1/sync/attendance/upload-v2',
+      headers,
+      payload: { ...punch, clientPunchId: randomUUID() },
+    });
+    assert.equal(failedSave.statusCode, 503);
+    assert.equal(failedSave.json().data.code, 'CLOCK_STORAGE_FAILED');
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert(
+      [...database.events.values()]
+        .map((row) => JSON.parse(row[8] as string))
+        .some(
+          (e) =>
+            e.action === 'server.upload' &&
+            e.outcome === 'failure' &&
+            e.errorCode === 'CLOCK_STORAGE_FAILED',
+        ),
+    );
+    database.failAttendance = false;
+    database.failDiagnostic = true;
+    assert.equal((await upload()).statusCode, 200); // audit failure cannot undo committed clock success
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    await app.close();
+  }
+});
